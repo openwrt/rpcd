@@ -16,6 +16,14 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/select.h>
+#include <time.h>
+
+#include <libubox/ulog.h>
+
 #include <rpcd/plugin.h>
 
 static struct blob_buf buf;
@@ -320,8 +328,80 @@ rpc_plugin_parse_signature(struct blob_attr *sig, struct ubus_method *method)
 	return true;
 }
 
+static int64_t
+rpc_plugin_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+
+	return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+
+static int
+rpc_plugin_read(int fd, char *buf, size_t len, int64_t deadline)
+{
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	int64_t left;
+	int rv;
+
+	do {
+		left = deadline - rpc_plugin_now_ms();
+
+		if (left <= 0)
+			return -1;
+
+		rv = poll(&pfd, 1, (int)left);
+	} while (rv < 0 && errno == EINTR);
+
+	if (rv <= 0)
+		return -1;
+
+	return read(fd, buf, len);
+}
+
+static bool
+rpc_plugin_wait(pid_t pid, int64_t deadline)
+{
+	struct timespec ts = { 0 };
+	sigset_t chld, mask;
+	bool exited = true;
+	int64_t left;
+
+	/* SIGCHLD is blocked except in pselect(), so that it ends the sleep
+	 * through the handler that uloop_init() installs, even when the
+	 * plugin exits right after the waitpid() check. The sleeps stay
+	 * short in case SIGCHLD has no handler. */
+	sigemptyset(&chld);
+	sigaddset(&chld, SIGCHLD);
+	sigprocmask(SIG_BLOCK, &chld, &mask);
+
+	while (waitpid(pid, NULL, WNOHANG) == 0)
+	{
+		left = deadline - rpc_plugin_now_ms();
+
+		if (left <= 0)
+		{
+			kill(pid, SIGKILL);
+
+			while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+				continue;
+
+			exited = false;
+			break;
+		}
+
+		ts.tv_nsec = ((left < 10) ? left : 10) * 1000000;
+		pselect(0, NULL, NULL, NULL, &ts, &mask);
+	}
+
+	sigprocmask(SIG_SETMASK, &mask, NULL);
+
+	return exited;
+}
+
 static struct ubus_object *
-rpc_plugin_parse_exec(const char *name, int fd)
+rpc_plugin_parse_exec(const char *name, int fd, int64_t deadline)
 {
 	int len, rem, n_method;
 	struct blob_attr *cur;
@@ -340,7 +420,7 @@ rpc_plugin_parse_exec(const char *name, int fd)
 	if (!tok)
 		return NULL;
 
-	while ((len = read(fd, outbuf, sizeof(outbuf))) > 0)
+	while ((len = rpc_plugin_read(fd, outbuf, sizeof(outbuf), deadline)) > 0)
 	{
 		jsobj = json_tokener_parse_ex(tok, outbuf, len);
 
@@ -421,6 +501,7 @@ rpc_plugin_register_exec(struct ubus_context *ctx, const char *path)
 	int rv = UBUS_STATUS_NO_DATA, fd, fds[2];
 	const char *name;
 	struct ubus_object *plugin;
+	int64_t deadline;
 
 	name = strrchr(path, '/');
 
@@ -429,6 +510,10 @@ rpc_plugin_register_exec(struct ubus_context *ctx, const char *path)
 
 	if (pipe(fds))
 		return UBUS_STATUS_UNKNOWN_ERROR;
+
+	/* rpcd serves nothing until every plugin has answered, so a plugin
+	 * that hangs must not get more time than an exec call would. */
+	deadline = rpc_plugin_now_ms() + rpc_exec_timeout;
 
 	switch ((pid = fork()))
 	{
@@ -463,7 +548,7 @@ rpc_plugin_register_exec(struct ubus_context *ctx, const char *path)
 		 * printing a complete JSON object. */
 		close(fds[1]);
 
-		plugin = rpc_plugin_parse_exec(name + 1, fds[0]);
+		plugin = rpc_plugin_parse_exec(name + 1, fds[0], deadline);
 
 		if (!plugin)
 			goto out;
@@ -472,7 +557,11 @@ rpc_plugin_register_exec(struct ubus_context *ctx, const char *path)
 
 out:
 		close(fds[0]);
-		waitpid(pid, NULL, 0);
+
+		/* The plugin may also keep running after its list, or after
+		 * closing stdout, so wait for it with the same deadline. */
+		if (!rpc_plugin_wait(pid, deadline))
+			ULOG_WARN("Timeout waiting for %s list\n", path);
 
 		return rv;
 	}
