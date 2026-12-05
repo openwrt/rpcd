@@ -1157,6 +1157,22 @@ rpc_reclaim_apply_session(const char *expected_username)
 	return ses;
 }
 
+static struct rpc_session *
+rpc_login_setup_session(struct rpc_session *ses, int timeout,
+                        struct uci_section *login, struct blob_attr *username)
+{
+	if (!ses)
+		ses = rpc_session_create(timeout);
+
+	if (!ses)
+		return NULL;
+
+	rpc_login_setup_acls(ses, login);
+	rpc_session_set(ses, username);
+
+	return ses;
+}
+
 static int
 rpc_handle_login(struct ubus_context *ctx, struct ubus_object *obj,
                  struct ubus_request_data *req, const char *method,
@@ -1200,18 +1216,13 @@ rpc_handle_login(struct ubus_context *ctx, struct ubus_object *obj,
 	 */
 
 	ses = rpc_reclaim_apply_session(blobmsg_get_string(tb[RPC_L_USERNAME]));
-
-	if (!ses)
-		ses = rpc_session_create(timeout);
+	ses = rpc_login_setup_session(ses, timeout, login, tb[RPC_L_USERNAME]);
 
 	if (!ses) {
 		rv = UBUS_STATUS_UNKNOWN_ERROR;
 		goto out;
 	}
 
-	rpc_login_setup_acls(ses, login);
-
-	rpc_session_set(ses, tb[RPC_L_USERNAME]);
 	rpc_session_dump(ses, ctx, req);
 
 out:
