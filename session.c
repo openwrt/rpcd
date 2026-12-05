@@ -27,6 +27,7 @@
 #include <glob.h>
 #include <uci.h>
 #include <limits.h>
+#include <time.h>
 
 #ifdef HAVE_SHADOW
 #include <shadow.h>
@@ -126,6 +127,67 @@ static const struct blobmsg_policy login_policy[__RPC_L_MAX] = {
 	[RPC_L_USERNAME] = { .name = "username", .type = BLOBMSG_TYPE_STRING },
 	[RPC_L_PASSWORD] = { .name = "password", .type = BLOBMSG_TYPE_STRING },
 	[RPC_L_TIMEOUT]  = { .name = "timeout", .type = BLOBMSG_TYPE_INT32 },
+};
+
+#define RPC_PERSISTENT_DIRECTORY	"/etc/rpcd/persistent"
+#define RPC_PERSISTENT_USED_DIRECTORY	"/var/run/rpcd/persistent-used"
+#define RPC_PERSISTENT_VALIDATOR_LEN	(2 * RPC_SID_LEN)
+#define RPC_PERSISTENT_TOKEN_LEN	(RPC_SID_LEN + 1 + RPC_PERSISTENT_VALIDATOR_LEN)
+
+enum {
+	RPC_PE_SID,
+	RPC_PE_LABEL,
+	__RPC_PE_MAX,
+};
+static const struct blobmsg_policy persist_policy[__RPC_PE_MAX] = {
+	[RPC_PE_SID] = { .name = "ubus_rpc_session", .type = BLOBMSG_TYPE_STRING },
+	[RPC_PE_LABEL] = { .name = "label", .type = BLOBMSG_TYPE_STRING },
+};
+
+enum {
+	RPC_RS_TOKEN,
+	RPC_RS_TIMEOUT,
+	__RPC_RS_MAX,
+};
+static const struct blobmsg_policy resume_policy[__RPC_RS_MAX] = {
+	[RPC_RS_TOKEN] = { .name = "token", .type = BLOBMSG_TYPE_STRING },
+	[RPC_RS_TIMEOUT] = { .name = "timeout", .type = BLOBMSG_TYPE_INT32 },
+};
+
+enum {
+	RPC_RF_TOKEN,
+	__RPC_RF_MAX,
+};
+static const struct blobmsg_policy forget_policy[__RPC_RF_MAX] = {
+	[RPC_RF_TOKEN] = { .name = "token", .type = BLOBMSG_TYPE_STRING },
+};
+
+enum {
+	RPC_UP_SID,
+	RPC_UP_SELECTOR,
+	RPC_UP_KEEP,
+	__RPC_UP_MAX,
+};
+static const struct blobmsg_policy unpersist_policy[__RPC_UP_MAX] = {
+	[RPC_UP_SID] = { .name = "ubus_rpc_session", .type = BLOBMSG_TYPE_STRING },
+	[RPC_UP_SELECTOR] = { .name = "selector", .type = BLOBMSG_TYPE_STRING },
+	[RPC_UP_KEEP] = { .name = "keep", .type = BLOBMSG_TYPE_STRING },
+};
+
+enum {
+	RPC_RT_USERNAME,
+	RPC_RT_VERIFIER,
+	RPC_RT_PWFP,
+	RPC_RT_CREATED,
+	RPC_RT_LABEL,
+	__RPC_RT_MAX,
+};
+static const struct blobmsg_policy token_policy[__RPC_RT_MAX] = {
+	[RPC_RT_USERNAME] = { .name = "username", .type = BLOBMSG_TYPE_STRING },
+	[RPC_RT_VERIFIER] = { .name = "verifier", .type = BLOBMSG_TYPE_STRING },
+	[RPC_RT_PWFP] = { .name = "pwfp", .type = BLOBMSG_TYPE_STRING },
+	[RPC_RT_CREATED] = { .name = "created", .type = BLOBMSG_TYPE_INT64 },
+	[RPC_RT_LABEL] = { .name = "label", .type = BLOBMSG_TYPE_STRING },
 };
 
 /*
@@ -1319,6 +1381,593 @@ fail:
 }
 
 static bool
+rpc_persistent_enabled(struct uci_context *uci)
+{
+	static const char * const off[] = { "0", "no", "off", "false", "disabled" };
+	char path[] = "rpcd.@rpcd[0].persistent";
+	struct uci_ptr ptr;
+	int i;
+
+	if (uci_lookup_ptr(uci, &ptr, path, true) || !ptr.o ||
+	    ptr.o->type != UCI_TYPE_STRING)
+		return true;
+
+	for (i = 0; i < ARRAY_SIZE(off); i++)
+		if (!strcmp(ptr.o->v.string, off[i]))
+			return false;
+
+	return true;
+}
+
+#ifdef HAVE_SHADOW
+static const char *
+rpc_login_system_hash(const char *user)
+{
+	struct spwd *sp = getspnam(user);
+
+	return sp ? sp->sp_pwdp : NULL;
+}
+#else
+static const char *
+rpc_login_system_hash(const char *user)
+{
+	struct passwd *pw = getpwnam(user);
+
+	return pw ? pw->pw_passwd : NULL;
+}
+#endif
+
+static const char *
+rpc_login_password_hash(struct uci_context *uci, struct uci_section *login)
+{
+	const char *hash;
+
+	hash = uci_lookup_option_string(uci, login, "password");
+
+	if (!hash)
+		return "";
+
+	if (strncmp(hash, "$p$", 3))
+		return hash;
+
+	return rpc_login_system_hash(hash + 3);
+}
+
+/* Hash a secret with a fresh salt when setting is NULL, otherwise with the
+ * salt of setting, a hash produced earlier. */
+static char *
+rpc_persistent_hash(const char *secret, const char *setting)
+{
+	char salt[sizeof("$5$") + RPC_SID_LEN] = "$5$";
+	char *hash;
+
+	if (!secret)
+		return NULL;
+
+	if (!setting) {
+		if (rpc_random(salt + strlen("$5$")))
+			return NULL;
+
+		setting = salt;
+	}
+
+	hash = crypt(secret, setting);
+
+	if (!hash || *hash != '$')
+		return NULL;
+
+	return strdup(hash);
+}
+
+static bool
+rpc_persistent_verify(const char *secret, const char *stored)
+{
+	unsigned char diff = 0;
+	char *hash;
+	size_t i;
+
+	hash = rpc_persistent_hash(secret, stored);
+
+	if (!hash)
+		return false;
+
+	if (strlen(hash) != strlen(stored)) {
+		free(hash);
+		return false;
+	}
+
+	for (i = 0; hash[i]; i++)
+		diff |= hash[i] ^ stored[i];
+
+	free(hash);
+
+	return !diff;
+}
+
+static bool
+rpc_persistent_split(const char *token, char *selector, const char **validator)
+{
+	const char *p;
+
+	if (strlen(token) != RPC_PERSISTENT_TOKEN_LEN || token[RPC_SID_LEN] != '.')
+		return false;
+
+	memcpy(selector, token, RPC_SID_LEN);
+	selector[RPC_SID_LEN] = 0;
+	*validator = token + RPC_SID_LEN + 1;
+
+	for (p = *validator; *p; p++)
+		if (!isxdigit((unsigned char)*p))
+			return false;
+
+	return rpc_validate_sid(selector);
+}
+
+static struct blob_attr *
+rpc_persistent_load(const char *selector, struct blob_attr **tb)
+{
+	struct blob_attr *attr;
+	char path[PATH_MAX];
+
+	if (!rpc_validate_sid(selector))
+		return NULL;
+
+	snprintf(path, sizeof(path), RPC_PERSISTENT_DIRECTORY "/%s", selector);
+
+	attr = rpc_blob_from_file(path);
+
+	if (!attr)
+		return NULL;
+
+	blobmsg_parse(token_policy, __RPC_RT_MAX, tb,
+	              blob_data(attr), blob_len(attr));
+
+	if (!tb[RPC_RT_USERNAME] || !tb[RPC_RT_VERIFIER] || !tb[RPC_RT_PWFP]) {
+		free(attr);
+		return NULL;
+	}
+
+	return attr;
+}
+
+static int
+rpc_persistent_store(const char *selector, struct blob_attr *attr)
+{
+	char path[PATH_MAX], tmp[PATH_MAX];
+
+	mkdir("/etc/rpcd", 0700);
+	mkdir(RPC_PERSISTENT_DIRECTORY, 0700);
+
+	snprintf(path, sizeof(path), RPC_PERSISTENT_DIRECTORY "/%s", selector);
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+
+	unlink(tmp);
+
+	if (rpc_blob_to_file(tmp, attr) < 0)
+		return -1;
+
+	if (rename(tmp, path)) {
+		unlink(tmp);
+		return -1;
+	}
+
+	return 0;
+}
+
+static void
+rpc_persistent_remove(const char *selector)
+{
+	char path[PATH_MAX];
+
+	snprintf(path, sizeof(path), RPC_PERSISTENT_DIRECTORY "/%s", selector);
+	unlink(path);
+
+	snprintf(path, sizeof(path), RPC_PERSISTENT_USED_DIRECTORY "/%s", selector);
+	unlink(path);
+}
+
+static void
+rpc_persistent_touch(const char *selector)
+{
+	char path[PATH_MAX];
+	int fd;
+
+	mkdir("/var/run/rpcd", 0700);
+	mkdir(RPC_PERSISTENT_USED_DIRECTORY, 0700);
+
+	snprintf(path, sizeof(path), RPC_PERSISTENT_USED_DIRECTORY "/%s", selector);
+
+	fd = open(path, O_WRONLY | O_CREAT, 0600);
+
+	if (fd >= 0)
+		close(fd);
+}
+
+static bool
+rpc_persistent_used(const char *selector)
+{
+	char path[PATH_MAX];
+	struct stat s;
+
+	snprintf(path, sizeof(path), RPC_PERSISTENT_USED_DIRECTORY "/%s", selector);
+
+	return !stat(path, &s);
+}
+
+static const char *
+rpc_session_username(struct rpc_session *ses)
+{
+	struct rpc_session_data *username;
+
+	username = avl_find_element(&ses->data, "username", username, avl);
+
+	if (!username || blobmsg_type(username->attr) != BLOBMSG_TYPE_STRING)
+		return NULL;
+
+	return blobmsg_get_string(username->attr);
+}
+
+static bool
+rpc_persistent_all_users(struct rpc_session *ses, const char *perm)
+{
+	return rpc_session_acl_allowed(ses, "persistent", "all-users", perm) ||
+	       rpc_session_acl_allowed(ses, "persistent", "all-users", "write");
+}
+
+static int
+rpc_persistent_issue(struct uci_context *uci, struct uci_section *login,
+                     const char *username, struct blob_attr *label,
+                     char *token)
+{
+	char validator[RPC_PERSISTENT_VALIDATOR_LEN + 1];
+	char selector[RPC_SID_LEN + 1];
+	char *verifier = NULL;
+	char *pwfp = NULL;
+	int rv = -1;
+
+	if (rpc_random(selector) || rpc_random(validator) ||
+	    rpc_random(validator + RPC_SID_LEN))
+		return -1;
+
+	verifier = rpc_persistent_hash(validator, NULL);
+	pwfp = rpc_persistent_hash(rpc_login_password_hash(uci, login), NULL);
+
+	if (!verifier || !pwfp)
+		goto out;
+
+	blob_buf_init(&buf, 0);
+	blobmsg_add_string(&buf, "username", username);
+	blobmsg_add_string(&buf, "verifier", verifier);
+	blobmsg_add_string(&buf, "pwfp", pwfp);
+	blobmsg_add_u64(&buf, "created", time(NULL));
+
+	if (label)
+		blobmsg_add_string(&buf, "label", blobmsg_get_string(label));
+
+	if (rpc_persistent_store(selector, buf.head))
+		goto out;
+
+	snprintf(token, RPC_PERSISTENT_TOKEN_LEN + 1, "%s.%s", selector, validator);
+	rv = 0;
+
+out:
+	free(verifier);
+	free(pwfp);
+
+	return rv;
+}
+
+static int
+rpc_handle_persist(struct ubus_context *ctx, struct ubus_object *obj,
+                   struct ubus_request_data *req, const char *method,
+                   struct blob_attr *msg)
+{
+	char token[RPC_PERSISTENT_TOKEN_LEN + 1];
+	struct blob_attr *tb[__RPC_PE_MAX];
+	struct uci_context *uci = NULL;
+	struct uci_section *login;
+	struct rpc_session *ses;
+	const char *username;
+	int rv = 0;
+
+	blobmsg_parse(persist_policy, __RPC_PE_MAX, tb, blob_data(msg), blob_len(msg));
+
+	if (!tb[RPC_PE_SID])
+		return UBUS_STATUS_INVALID_ARGUMENT;
+
+	ses = rpc_session_get(blobmsg_data(tb[RPC_PE_SID]));
+
+	if (!ses)
+		return UBUS_STATUS_NOT_FOUND;
+
+	username = rpc_session_username(ses);
+
+	if (!username)
+		return UBUS_STATUS_PERMISSION_DENIED;
+
+	uci = uci_alloc_context();
+
+	if (!uci)
+		return UBUS_STATUS_UNKNOWN_ERROR;
+
+	if (!rpc_persistent_enabled(uci)) {
+		rv = UBUS_STATUS_PERMISSION_DENIED;
+		goto out;
+	}
+
+	login = rpc_login_test_login(uci, username, NULL);
+
+	if (!login) {
+		rv = UBUS_STATUS_PERMISSION_DENIED;
+		goto out;
+	}
+
+	if (rpc_persistent_issue(uci, login, username, tb[RPC_PE_LABEL], token)) {
+		rv = UBUS_STATUS_UNKNOWN_ERROR;
+		goto out;
+	}
+
+	blob_buf_init(&buf, 0);
+	blobmsg_add_string(&buf, "token", token);
+	ubus_send_reply(ctx, req, buf.head);
+
+out:
+	uci_free_context(uci);
+
+	return rv;
+}
+
+static int
+rpc_handle_resume(struct ubus_context *ctx, struct ubus_object *obj,
+                  struct ubus_request_data *req, const char *method,
+                  struct blob_attr *msg)
+{
+	struct blob_attr *tb[__RPC_RS_MAX], *rt[__RPC_RT_MAX];
+	int timeout = RPC_DEFAULT_SESSION_TIMEOUT;
+	int rv = UBUS_STATUS_PERMISSION_DENIED;
+	struct uci_context *uci = NULL;
+	char selector[RPC_SID_LEN + 1];
+	struct blob_attr *attr = NULL;
+	struct uci_section *login;
+	struct rpc_session *ses;
+	const char *validator;
+
+	blobmsg_parse(resume_policy, __RPC_RS_MAX, tb, blob_data(msg), blob_len(msg));
+
+	if (!tb[RPC_RS_TOKEN] ||
+	    !rpc_persistent_split(blobmsg_get_string(tb[RPC_RS_TOKEN]), selector, &validator))
+		return UBUS_STATUS_INVALID_ARGUMENT;
+
+	attr = rpc_persistent_load(selector, rt);
+
+	if (!attr)
+		return UBUS_STATUS_PERMISSION_DENIED;
+
+	if (!rpc_persistent_verify(validator, blobmsg_get_string(rt[RPC_RT_VERIFIER])))
+		goto out;
+
+	uci = uci_alloc_context();
+
+	if (!uci) {
+		rv = UBUS_STATUS_UNKNOWN_ERROR;
+		goto out;
+	}
+
+	if (!rpc_persistent_enabled(uci))
+		goto out;
+
+	login = rpc_login_test_login(uci, blobmsg_get_string(rt[RPC_RT_USERNAME]), NULL);
+
+	if (!login ||
+	    !rpc_persistent_verify(rpc_login_password_hash(uci, login),
+	                           blobmsg_get_string(rt[RPC_RT_PWFP]))) {
+		rpc_persistent_remove(selector);
+		goto out;
+	}
+
+	if (tb[RPC_RS_TIMEOUT])
+		timeout = blobmsg_get_u32(tb[RPC_RS_TIMEOUT]);
+
+	ses = rpc_login_setup_session(NULL, timeout, login, rt[RPC_RT_USERNAME]);
+
+	if (!ses) {
+		rv = UBUS_STATUS_UNKNOWN_ERROR;
+		goto out;
+	}
+
+	rpc_persistent_touch(selector);
+	rpc_session_dump(ses, ctx, req);
+	rv = 0;
+
+out:
+	if (uci)
+		uci_free_context(uci);
+
+	free(attr);
+
+	return rv;
+}
+
+static int
+rpc_handle_forget(struct ubus_context *ctx, struct ubus_object *obj,
+                  struct ubus_request_data *req, const char *method,
+                  struct blob_attr *msg)
+{
+	struct blob_attr *tb[__RPC_RF_MAX], *rt[__RPC_RT_MAX];
+	int rv = UBUS_STATUS_PERMISSION_DENIED;
+	char selector[RPC_SID_LEN + 1];
+	struct blob_attr *attr;
+	const char *validator;
+
+	blobmsg_parse(forget_policy, __RPC_RF_MAX, tb, blob_data(msg), blob_len(msg));
+
+	if (!tb[RPC_RF_TOKEN] ||
+	    !rpc_persistent_split(blobmsg_get_string(tb[RPC_RF_TOKEN]), selector, &validator))
+		return UBUS_STATUS_INVALID_ARGUMENT;
+
+	attr = rpc_persistent_load(selector, rt);
+
+	if (!attr)
+		return UBUS_STATUS_NOT_FOUND;
+
+	if (rpc_persistent_verify(validator, blobmsg_get_string(rt[RPC_RT_VERIFIER]))) {
+		rpc_persistent_remove(selector);
+		rv = 0;
+	}
+
+	free(attr);
+
+	return rv;
+}
+
+static void
+rpc_persistent_dump(struct blob_buf *b, const char *selector, struct blob_attr **rt)
+{
+	void *c;
+
+	c = blobmsg_open_table(b, NULL);
+	blobmsg_add_string(b, "selector", selector);
+	blobmsg_add_string(b, "username", blobmsg_get_string(rt[RPC_RT_USERNAME]));
+
+	if (rt[RPC_RT_CREATED])
+		blobmsg_add_u64(b, "created", blobmsg_get_u64(rt[RPC_RT_CREATED]));
+
+	if (rt[RPC_RT_LABEL])
+		blobmsg_add_string(b, "label", blobmsg_get_string(rt[RPC_RT_LABEL]));
+
+	blobmsg_add_u8(b, "used", rpc_persistent_used(selector));
+	blobmsg_close_table(b, c);
+}
+
+static int
+rpc_handle_persisted(struct ubus_context *ctx, struct ubus_object *obj,
+                     struct ubus_request_data *req, const char *method,
+                     struct blob_attr *msg)
+{
+	struct blob_attr *tb, *attr, *rt[__RPC_RT_MAX];
+	struct rpc_session *ses;
+	const char *username;
+	struct dirent *e;
+	bool all;
+	void *c;
+	DIR *d;
+
+	blobmsg_parse(sid_policy, __RPC_SI_MAX, &tb, blob_data(msg), blob_len(msg));
+
+	if (!tb)
+		return UBUS_STATUS_INVALID_ARGUMENT;
+
+	ses = rpc_session_get(blobmsg_data(tb));
+
+	if (!ses)
+		return UBUS_STATUS_NOT_FOUND;
+
+	username = rpc_session_username(ses);
+	all = rpc_persistent_all_users(ses, "read");
+
+	if (!username && !all)
+		return UBUS_STATUS_PERMISSION_DENIED;
+
+	blob_buf_init(&buf, 0);
+	c = blobmsg_open_array(&buf, "tokens");
+
+	d = opendir(RPC_PERSISTENT_DIRECTORY);
+
+	while (d && (e = readdir(d)) != NULL) {
+		attr = rpc_persistent_load(e->d_name, rt);
+
+		if (!attr)
+			continue;
+
+		if (all || !strcmp(username, blobmsg_get_string(rt[RPC_RT_USERNAME])))
+			rpc_persistent_dump(&buf, e->d_name, rt);
+
+		free(attr);
+	}
+
+	if (d)
+		closedir(d);
+
+	blobmsg_close_array(&buf, c);
+	ubus_send_reply(ctx, req, buf.head);
+
+	return 0;
+}
+
+static bool
+rpc_persistent_owned(const char *selector, const char *username, bool all)
+{
+	struct blob_attr *attr, *rt[__RPC_RT_MAX];
+	bool owned;
+
+	attr = rpc_persistent_load(selector, rt);
+
+	if (!attr)
+		return false;
+
+	owned = all || (username &&
+	                !strcmp(username, blobmsg_get_string(rt[RPC_RT_USERNAME])));
+
+	free(attr);
+
+	return owned;
+}
+
+static int
+rpc_handle_unpersist(struct ubus_context *ctx, struct ubus_object *obj,
+                     struct ubus_request_data *req, const char *method,
+                     struct blob_attr *msg)
+{
+	struct blob_attr *tb[__RPC_UP_MAX];
+	struct rpc_session *ses;
+	const char *username;
+	const char *keep;
+	struct dirent *e;
+	DIR *d;
+
+	blobmsg_parse(unpersist_policy, __RPC_UP_MAX, tb, blob_data(msg), blob_len(msg));
+
+	if (!tb[RPC_UP_SID] || (!tb[RPC_UP_SELECTOR] && !tb[RPC_UP_KEEP]))
+		return UBUS_STATUS_INVALID_ARGUMENT;
+
+	ses = rpc_session_get(blobmsg_data(tb[RPC_UP_SID]));
+
+	if (!ses)
+		return UBUS_STATUS_NOT_FOUND;
+
+	username = rpc_session_username(ses);
+
+	if (tb[RPC_UP_SELECTOR]) {
+		if (!rpc_persistent_owned(blobmsg_get_string(tb[RPC_UP_SELECTOR]), username,
+		                          rpc_persistent_all_users(ses, "write")))
+			return UBUS_STATUS_PERMISSION_DENIED;
+
+		rpc_persistent_remove(blobmsg_get_string(tb[RPC_UP_SELECTOR]));
+
+		return 0;
+	}
+
+	if (!username)
+		return UBUS_STATUS_PERMISSION_DENIED;
+
+	keep = blobmsg_get_string(tb[RPC_UP_KEEP]);
+	d = opendir(RPC_PERSISTENT_DIRECTORY);
+
+	while (d && (e = readdir(d)) != NULL) {
+		if (!strcmp(e->d_name, keep) ||
+		    !rpc_persistent_owned(e->d_name, username, false))
+			continue;
+
+		rpc_persistent_remove(e->d_name);
+	}
+
+	if (d)
+		closedir(d);
+
+	return 0;
+}
+
+static bool
 rpc_session_from_blob(struct uci_context *uci, struct blob_attr *attr,
                       const char *dirname)
 {
@@ -1398,6 +2047,13 @@ int rpc_session_api_init(struct ubus_context *ctx)
 		                RPC_SESSION_TAG_OPEN),
 		UBUS_METHOD_TAG("login",   rpc_handle_login,   login_policy,
 		                RPC_SESSION_TAG_OPEN),
+		UBUS_METHOD("persist",     rpc_handle_persist, persist_policy),
+		UBUS_METHOD_TAG("resume",  rpc_handle_resume,  resume_policy,
+		                RPC_SESSION_TAG_OPEN),
+		UBUS_METHOD_TAG("forget",  rpc_handle_forget,  forget_policy,
+		                RPC_SESSION_TAG_OPEN),
+		UBUS_METHOD("persisted",   rpc_handle_persisted, sid_policy),
+		UBUS_METHOD("unpersist",   rpc_handle_unpersist, unpersist_policy),
 	};
 
 	static struct ubus_object_type session_type =
