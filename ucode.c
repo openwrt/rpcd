@@ -222,7 +222,7 @@ rpc_ucode_blob_to_ucv(uc_vm_t *vm, struct blob_attr *attr, bool table, const cha
 	if (!blobmsg_check_attr(attr, false))
 		return NULL;
 
-	if (table && blobmsg_name(attr)[0])
+	if (table && blob_is_extended(attr) && blobmsg_name(attr)[0])
 		*name = blobmsg_name(attr);
 
 	data = blobmsg_data(attr);
