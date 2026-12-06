@@ -1162,7 +1162,7 @@ rpc_file_exec_run(const char *cmd, const struct blob_attr *sid,
 		{
 			blobmsg_for_each_attr(cur, env, rem)
 			{
-				if (blobmsg_type(cur) != BLOBMSG_TYPE_STRING)
+				if (blobmsg_type(cur) != BLOBMSG_TYPE_STRING || !blob_is_extended(cur))
 					continue;
 
 				setenv(blobmsg_name(cur), blobmsg_data(cur), 1);
