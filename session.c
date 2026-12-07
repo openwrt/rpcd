@@ -701,7 +701,7 @@ rpc_handle_set(struct ubus_context *ctx, struct ubus_object *obj,
 		return UBUS_STATUS_NOT_FOUND;
 
 	blobmsg_for_each_attr(attr, tb[RPC_SS_VALUES], rem) {
-		if (!blobmsg_name(attr)[0])
+		if (!blob_is_extended(attr) || !blobmsg_name(attr)[0])
 			continue;
 
 		rpc_session_set(ses, attr);

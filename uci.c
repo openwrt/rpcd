@@ -490,7 +490,7 @@ rpc_uci_match_section(struct uci_section *s,
 
 	blobmsg_for_each_attr(cur, matches, rem)
 	{
-		if (!rpc_uci_format_blob(cur, &cmp))
+		if (!blob_is_extended(cur) || !rpc_uci_format_blob(cur, &cmp))
 			continue;
 
 		uci_foreach_element(&s->options, e)
@@ -748,6 +748,8 @@ rpc_uci_add(struct ubus_context *ctx, struct ubus_object *obj,
 		{
 			ptr.flags = 0;
 			ptr.o = NULL;
+			if (!blob_is_extended(cur))
+				continue;
 			ptr.option = blobmsg_name(cur);
 
 			if (!rpc_uci_verify_name(ptr.option))
@@ -832,6 +834,8 @@ rpc_uci_merge_set(struct blob_attr *opt, struct uci_ptr *ptr)
 
 	ptr->flags = 0;
 	ptr->o = NULL;
+	if (!blob_is_extended(opt))
+		return UBUS_STATUS_INVALID_ARGUMENT;
 	ptr->option = blobmsg_name(opt);
 	ptr->value = NULL;
 
