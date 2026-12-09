@@ -22,6 +22,7 @@
 #include <libubox/avl-cmp.h>
 #include <libubox/blobmsg.h>
 #include <libubox/utils.h>
+#include <libubox/ulog.h>
 #include <libubus.h>
 #include <fnmatch.h>
 #include <glob.h>
@@ -80,12 +81,14 @@ enum {
 	RPC_SA_SID,
 	RPC_SA_SCOPE,
 	RPC_SA_OBJECTS,
+	RPC_SA_USERNAME,
 	__RPC_SA_MAX,
 };
 static const struct blobmsg_policy acl_policy[__RPC_SA_MAX] = {
 	[RPC_SA_SID] = { .name = "ubus_rpc_session", .type = BLOBMSG_TYPE_STRING },
 	[RPC_SA_SCOPE] = { .name = "scope", .type = BLOBMSG_TYPE_STRING },
 	[RPC_SA_OBJECTS] = { .name = "objects", .type = BLOBMSG_TYPE_ARRAY },
+	[RPC_SA_USERNAME] = { .name = "username", .type = BLOBMSG_TYPE_STRING },
 };
 
 enum {
@@ -540,6 +543,61 @@ rpc_session_revoke(struct rpc_session *ses,
 	return 0;
 }
 
+static struct uci_section *
+rpc_login_test_login(struct uci_context *uci,
+                     const char *username, const char *password);
+
+static void
+rpc_login_setup_acls(struct rpc_session *ses, struct uci_section *login);
+
+static void
+rpc_session_set(struct rpc_session *ses, struct blob_attr *val);
+
+/*
+ * Apply the ACLs of a user's login section to a session, as a password
+ * login would, for a caller that established the user's identity by other
+ * means (e.g. a passkey).
+ */
+static int
+rpc_session_grant_user(struct rpc_session *ses, struct blob_attr *username,
+                       struct ubus_request_data *req)
+{
+	struct rpc_session_data *cur;
+	struct uci_context *uci;
+	struct uci_section *login;
+	const char *user = blobmsg_get_string(username);
+
+	if (!strcmp(ses->id, RPC_DEFAULT_SESSION_ID))
+		return UBUS_STATUS_PERMISSION_DENIED;
+
+	cur = avl_find_element(&ses->data, "username", cur, avl);
+
+	if (cur && (blobmsg_type(cur->attr) != BLOBMSG_TYPE_STRING ||
+	            strcmp(blobmsg_get_string(cur->attr), user)))
+		return UBUS_STATUS_PERMISSION_DENIED;
+
+	uci = uci_alloc_context();
+
+	if (!uci)
+		return UBUS_STATUS_UNKNOWN_ERROR;
+
+	/* a NULL password matches the login section by username alone */
+	login = rpc_login_test_login(uci, user, NULL);
+
+	if (!login) {
+		uci_free_context(uci);
+		return UBUS_STATUS_NOT_FOUND;
+	}
+
+	rpc_login_setup_acls(ses, login);
+	rpc_session_set(ses, username);
+	uci_free_context(uci);
+
+	ULOG_NOTE("granted ACLs of user %s to session %s for %s\n", user,
+	          ses->id, req->acl.user ? req->acl.user : "(unknown)");
+
+	return 0;
+}
 
 static int
 rpc_handle_acl(struct ubus_context *ctx, struct ubus_object *obj,
@@ -564,6 +622,14 @@ rpc_handle_acl(struct ubus_context *ctx, struct ubus_object *obj,
 	ses = rpc_session_get(blobmsg_data(tb[RPC_SA_SID]));
 	if (!ses)
 		return UBUS_STATUS_NOT_FOUND;
+
+	if (tb[RPC_SA_USERNAME]) {
+		if (strcmp(method, "grant") ||
+		    tb[RPC_SA_SCOPE] || tb[RPC_SA_OBJECTS])
+			return UBUS_STATUS_INVALID_ARGUMENT;
+
+		return rpc_session_grant_user(ses, tb[RPC_SA_USERNAME], req);
+	}
 
 	if (tb[RPC_SA_SCOPE])
 		scope = blobmsg_data(tb[RPC_SA_SCOPE]);
