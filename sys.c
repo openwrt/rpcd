@@ -202,7 +202,7 @@ rpc_sys_packagelist(struct ubus_context *ctx, struct ubus_object *obj,
                 struct blob_attr *msg)
 {
 	struct blob_attr *tb[__RPC_PACKAGELIST_MAX];
-	bool all = false;
+	bool all = false, provided = false;
 	struct blob_buf buf = { 0 };
 	/* line len = prefix(2) + content(512) + newline + null = 516 */
 	char line[516], abi[128], pkg[128], ver[128];
@@ -219,6 +219,7 @@ rpc_sys_packagelist(struct ubus_context *ctx, struct ubus_object *obj,
 	 * PACKAGE_ABIVERSION     "ABIVersion"      "g:openwrt:abiversion="
 	 * PACKAGE_AUTOINSTALLED  "Auto-Installed"  package listed in 'world', not a db field
 	 * PACKAGE_NAME           "Package"         "P"
+	 * PACKAGE_PROVIDES       "Provides"        "p"
 	 * PACKAGE_STATUS         "Status"          package listed in db, not a status value
 	 * PACKAGE_VERSION        "Version"         "V"
 	*/
@@ -341,6 +342,21 @@ rpc_sys_packagelist(struct ubus_context *ctx, struct ubus_object *obj,
 			if (sscanf(line, "V: %127s", ver) != 1)
 				ver[0] = '\0';
 			break;
+		case 'p':
+			/* A continuation of a long line may also start with 'p' */
+			if (all || line[1] != ':')
+				break;
+			for (token = strtok(line+2, " \n");
+			     token && !provided;
+			     token = strtok(NULL, " \n")) {
+				/* Several packages may provide the same unversioned name, skip it */
+				char *eq = strchr(token, '=');
+				if (!eq)
+					continue;
+				*eq = '\0';
+				provided = is_all_or_world(token, world);
+			}
+			break;
 		case 'g':
 			/* this is a custom tag, defined in include/package-pack.mk */
 			token = strtok(line+2, " =\n");
@@ -358,7 +374,7 @@ rpc_sys_packagelist(struct ubus_context *ctx, struct ubus_object *obj,
 			if (is_blank(line)) {
 				if (pkg[0] && ver[0]) {
 					/* Need to check both ABI-versioned and non-versioned pkg */
-					bool keep = is_all_or_world(pkg, world);
+					bool keep = provided || is_all_or_world(pkg, world);
 					size_t plen = strlen(pkg), alen = strlen(abi);
 					/* The ABI version is expected to be a suffix of the
 					 * package name.  Guard against a malformed status file
@@ -373,6 +389,7 @@ rpc_sys_packagelist(struct ubus_context *ctx, struct ubus_object *obj,
 						blobmsg_add_string(&buf, pkg, ver);
 				}
 				abi[0] = pkg[0] = ver[0] = '\0';
+				provided = false;
 			}
 			break;
 		}
