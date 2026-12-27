@@ -419,7 +419,8 @@ rpc_sys_upgrade_start(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!fork()) {
 		/* wait for the RPC call to complete */
 		sleep(2);
-		return execv(c[0], c);
+		execv(c[0], c);
+		_exit(127);
 	}
 
 	return 0;
@@ -446,7 +447,8 @@ rpc_sys_factory(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!fork()) {
 		/* wait for the RPC call to complete */
 		sleep(2);
-		return execv(cmd[0], cmd);
+		execv(cmd[0], cmd);
+		_exit(127);
 	}
 
 	return 0;
