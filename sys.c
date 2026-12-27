@@ -16,6 +16,8 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#define _GNU_SOURCE /* pipe2() */
+
 #include <stdbool.h>
 #include <libubus.h>
 
@@ -103,7 +105,7 @@ rpc_cgi_password_set(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!(s.st_mode & S_IXUSR))
 		return UBUS_STATUS_PERMISSION_DENIED;
 
-	if (pipe(fds))
+	if (pipe2(fds, O_CLOEXEC))
 		return rpc_errno_status();
 
 	switch ((pid = fork()))
