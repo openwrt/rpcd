@@ -427,7 +427,7 @@ rpc_plugin_register_exec(struct ubus_context *ctx, const char *path)
 	if (!name)
 		return UBUS_STATUS_INVALID_ARGUMENT;
 
-	if (pipe(fds))
+	if (pipe2(fds, O_CLOEXEC))
 		return UBUS_STATUS_UNKNOWN_ERROR;
 
 	switch ((pid = fork()))

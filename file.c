@@ -1092,10 +1092,10 @@ rpc_file_exec_run(const char *cmd, const struct blob_attr *sid,
 	if (!c)
 		return UBUS_STATUS_UNKNOWN_ERROR;
 
-	if (pipe(opipe))
+	if (pipe2(opipe, O_CLOEXEC))
 		goto fail_opipe;
 
-	if (pipe(epipe))
+	if (pipe2(epipe, O_CLOEXEC))
 		goto fail_epipe;
 
 	switch ((pid = fork()))
