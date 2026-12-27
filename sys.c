@@ -141,21 +141,21 @@ rpc_cgi_password_set(struct ubus_context *ctx, struct ubus_object *obj,
 		n = write(fds[1], blobmsg_data(tb[RPC_P_PASSWORD]),
 		              blobmsg_data_len(tb[RPC_P_PASSWORD]) - 1);
 		if (n < 0)
-			return rpc_errno_status();
+			goto fail;
 
 		n = write(fds[1], "\n", 1);
 		if (n < 0)
-			return rpc_errno_status();
+			goto fail;
 
 		nanosleep(&ts, NULL);
 
 		n = write(fds[1], blobmsg_data(tb[RPC_P_PASSWORD]),
 		              blobmsg_data_len(tb[RPC_P_PASSWORD]) - 1);
 		if (n < 0)
-			return rpc_errno_status();
+			goto fail;
 		n = write(fds[1], "\n", 1);
 		if (n < 0)
-			return rpc_errno_status();
+			goto fail;
 
 		close(fds[1]);
 
@@ -163,6 +163,15 @@ rpc_cgi_password_set(struct ubus_context *ctx, struct ubus_object *obj,
 
 		return 0;
 	}
+
+fail:
+	ret = rpc_errno_status();
+
+	close(fds[1]);
+
+	waitpid(pid, NULL, 0);
+
+	return ret;
 }
 
 static bool
