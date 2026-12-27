@@ -16,6 +16,7 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#define _GNU_SOURCE
 #include <fcntl.h>
 #include <errno.h>
 #include <unistd.h>
@@ -143,11 +144,20 @@ rpc_exec_reply(struct rpc_exec_context *c, int rv)
 
 	blob_buf_free(&c->blob);
 
+	if (c->ipipe.fd.fd >= 0) {
+		ustream_free(&c->ipipe.stream);
+		close(c->ipipe.fd.fd);
+		c->ipipe.fd.fd = -1;
+	}
+
 	ustream_free(&c->opipe.stream);
 	ustream_free(&c->epipe.stream);
 
-	close(c->opipe.fd.fd);
-	close(c->epipe.fd.fd);
+	if (c->opipe.fd.fd >= 0)
+		close(c->opipe.fd.fd);
+
+	if (c->epipe.fd.fd >= 0)
+		close(c->epipe.fd.fd);
 
 	if (c->priv)
 		free(c->priv);
@@ -193,14 +203,17 @@ rpc_exec_process_cb(struct uloop_process *p, int stat)
 	ustream_poll(&c->opipe.stream);
 	ustream_poll(&c->epipe.stream);
 
-	close(c->opipe.fd.fd);
-	close(c->epipe.fd.fd);
+	if (c->opipe.fd.fd >= 0) {
+		uloop_fd_delete(&c->opipe.fd);
+		close(c->opipe.fd.fd);
+		c->opipe.fd.fd = -1;
+	}
 
-	/* ustream_free() does not reset the fd, and rpc_exec_reply() closes it
-	 * again later.  Mark the descriptors as consumed so that the second
-	 * close() cannot accidentally close an unrelated, meanwhile reused fd. */
-	c->opipe.fd.fd = -1;
-	c->epipe.fd.fd = -1;
+	if (c->epipe.fd.fd >= 0) {
+		uloop_fd_delete(&c->epipe.fd);
+		close(c->epipe.fd.fd);
+		c->epipe.fd.fd = -1;
+	}
 
 	ustream_poll(&c->opipe.stream);
 	ustream_poll(&c->epipe.stream);
@@ -216,6 +229,7 @@ rpc_exec_ipipe_write_cb(struct ustream *s, int bytes)
 	{
 		ustream_free(&c->ipipe.stream);
 		close(c->ipipe.fd.fd);
+		c->ipipe.fd.fd = -1;
 	}
 }
 
@@ -324,13 +338,13 @@ rpc_exec(const char **args, rpc_exec_write_cb_t in,
 	if (!c)
 		return UBUS_STATUS_UNKNOWN_ERROR;
 
-	if (pipe(ipipe))
+	if (pipe2(ipipe, O_CLOEXEC))
 		goto fail_ipipe;
 
-	if (pipe(opipe))
+	if (pipe2(opipe, O_CLOEXEC))
 		goto fail_opipe;
 
-	if (pipe(epipe))
+	if (pipe2(epipe, O_CLOEXEC))
 		goto fail_epipe;
 
 	switch ((pid = fork()))
@@ -364,6 +378,7 @@ rpc_exec(const char **args, rpc_exec_write_cb_t in,
 		c->stderr_cb = err;
 		c->finish_cb = end;
 		c->priv      = priv;
+		c->ipipe.fd.fd = -1;
 
 		ustream_declare_read(c->opipe, opipe[0], opipe);
 		ustream_declare_read(c->epipe, epipe[0], epipe);
