@@ -308,16 +308,31 @@ rpc_plugin_parse_signature(struct blob_attr *sig, struct ubus_method *method)
 			policy[n_attr].name = strdup(blobmsg_name(attr));
 			policy[n_attr].type = type;
 
+			if (!policy[n_attr].name)
+				goto fail;
+
 			n_attr++;
 		}
 	}
 
 	method->name = strdup(blobmsg_name(sig));
+
+	if (!method->name)
+		goto fail;
+
 	method->handler = rpc_plugin_call;
 	method->policy = policy;
 	method->n_policy = n_attr;
 
 	return true;
+
+fail:
+	while (n_attr > 0)
+		free((char *)policy[--n_attr].name);
+
+	free(policy);
+
+	return false;
 }
 
 static void
