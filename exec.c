@@ -143,6 +143,12 @@ rpc_exec_reply(struct rpc_exec_context *c, int rv)
 
 	blob_buf_free(&c->blob);
 
+	if (c->ipipe.fd.fd >= 0) {
+		ustream_free(&c->ipipe.stream);
+		close(c->ipipe.fd.fd);
+		c->ipipe.fd.fd = -1;
+	}
+
 	ustream_free(&c->opipe.stream);
 	ustream_free(&c->epipe.stream);
 
@@ -212,10 +218,16 @@ rpc_exec_ipipe_write_cb(struct ustream *s, int bytes)
 	struct rpc_exec_context *c =
 		container_of(s, struct rpc_exec_context, ipipe.stream);
 
-	if (c->stdin_cb(s, c->priv) <= 0)
+	/* Once stdin_cb has no more to write, the ustream may still hold data
+	 * that the pipe could not take yet: close the pipe when it is written. */
+	if (c->stdin_cb && c->stdin_cb(s, c->priv) <= 0)
+		c->stdin_cb = NULL;
+
+	if (!c->stdin_cb && !s->w.data_bytes)
 	{
 		ustream_free(&c->ipipe.stream);
 		close(c->ipipe.fd.fd);
+		c->ipipe.fd.fd = -1;
 	}
 }
 
@@ -364,6 +376,7 @@ rpc_exec(const char **args, rpc_exec_write_cb_t in,
 		c->stderr_cb = err;
 		c->finish_cb = end;
 		c->priv      = priv;
+		c->ipipe.fd.fd = -1;
 
 		ustream_declare_read(c->opipe, opipe[0], opipe);
 		ustream_declare_read(c->epipe, epipe[0], epipe);
