@@ -308,16 +308,58 @@ rpc_plugin_parse_signature(struct blob_attr *sig, struct ubus_method *method)
 			policy[n_attr].name = strdup(blobmsg_name(attr));
 			policy[n_attr].type = type;
 
+			if (!policy[n_attr].name)
+				goto fail;
+
 			n_attr++;
 		}
 	}
 
 	method->name = strdup(blobmsg_name(sig));
+
+	if (!method->name)
+		goto fail;
+
 	method->handler = rpc_plugin_call;
 	method->policy = policy;
 	method->n_policy = n_attr;
 
 	return true;
+
+fail:
+	while (n_attr > 0)
+		free((char *)policy[--n_attr].name);
+
+	free(policy);
+
+	return false;
+}
+
+static void
+rpc_plugin_free_methods(const struct ubus_method *methods, int n_method)
+{
+	int i, j;
+
+	for (i = 0; i < n_method; i++)
+	{
+		for (j = 0; j < methods[i].n_policy; j++)
+			free((char *)methods[i].policy[j].name);
+
+		free((char *)methods[i].policy);
+		free((char *)methods[i].name);
+	}
+
+	free((char *)methods);
+}
+
+static void
+rpc_plugin_free_exec(struct ubus_object *obj)
+{
+	rpc_plugin_free_methods(obj->methods, obj->n_methods);
+	free((char *)obj->type->name);
+	free(obj->type);
+	free((char *)obj->name);
+	free(obj);
 }
 
 static struct ubus_object *
@@ -388,30 +430,40 @@ rpc_plugin_parse_exec(const char *name, int fd)
 	obj = calloc(1, sizeof(*obj));
 
 	if (!obj)
-		return NULL;
+		goto free_methods;
 
 	obj_type = calloc(1, sizeof(*obj_type));
 
-	if (!obj_type) {
-		free(obj);
-		return NULL;
-	}
+	if (!obj_type)
+		goto free_obj;
 
-	if (asprintf((char **)&obj_type->name, "rpcd-plugin-exec-%s", name) < 0) {
-		free(obj);
-		free(obj_type);
-		return NULL;
-	}
+	if (asprintf((char **)&obj_type->name, "rpcd-plugin-exec-%s", name) < 0)
+		goto free_obj_type;
+
+	obj->name = strdup(name);
+
+	if (!obj->name)
+		goto free_obj_type_name;
 
 	obj_type->methods = methods;
 	obj_type->n_methods = n_method;
 
-	obj->name = strdup(name);
 	obj->type = obj_type;
 	obj->methods = methods;
 	obj->n_methods = n_method;
 
 	return obj;
+
+free_obj_type_name:
+	free((char *)obj_type->name);
+free_obj_type:
+	free(obj_type);
+free_obj:
+	free(obj);
+free_methods:
+	rpc_plugin_free_methods(methods, n_method);
+
+	return NULL;
 }
 
 static int
@@ -462,6 +514,9 @@ rpc_plugin_register_exec(struct ubus_context *ctx, const char *path)
 			goto out;
 
 		rv = ubus_add_object(ctx, plugin);
+
+		if (rv)
+			rpc_plugin_free_exec(plugin);
 
 out:
 		close(fds[0]);
