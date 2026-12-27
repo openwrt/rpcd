@@ -109,9 +109,10 @@ rpc_cgi_password_set(struct ubus_context *ctx, struct ubus_object *obj,
 	switch ((pid = fork()))
 	{
 	case -1:
+		ret = rpc_errno_status();
 		close(fds[0]);
 		close(fds[1]);
-		return rpc_errno_status();
+		return ret;
 
 	case 0:
 		uloop_done();
@@ -237,14 +238,18 @@ rpc_sys_packagelist(struct ubus_context *ctx, struct ubus_object *obj,
 		/* We return only those items appearing in 'world' file. */
 		int world_fd = open("/etc/apk/world", O_RDONLY);
 		if (world_fd == -1) {
+			int rv = rpc_errno_status();
+
 			fclose(f);
-			return rpc_errno_status();
+			return rv;
 		}
 
 		if (fstat(world_fd, &statbuf) == -1) {
+			int rv = rpc_errno_status();
+
 			close(world_fd);
 			fclose(f);
-			return rpc_errno_status();
+			return rv;
 		}
 
 		world_size = statbuf.st_size + 1;
