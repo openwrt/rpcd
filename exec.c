@@ -50,6 +50,18 @@ rpc_errno_status(void)
 	}
 }
 
+/* close both ends of a pipe, but keep errno for rpc_errno_status() */
+static void
+rpc_exec_close_pipe(int fds[2])
+{
+	int err = errno;
+
+	close(fds[0]);
+	close(fds[1]);
+
+	errno = err;
+}
+
 const char *
 rpc_exec_lookup(const char *cmd)
 {
@@ -396,16 +408,13 @@ rpc_exec(const char **args, rpc_exec_write_cb_t in,
 	return UBUS_STATUS_OK;
 
 fail_fork:
-	close(epipe[0]);
-	close(epipe[1]);
+	rpc_exec_close_pipe(epipe);
 
 fail_epipe:
-	close(opipe[0]);
-	close(opipe[1]);
+	rpc_exec_close_pipe(opipe);
 
 fail_opipe:
-	close(ipipe[0]);
-	close(ipipe[1]);
+	rpc_exec_close_pipe(ipipe);
 
 fail_ipipe:
 	free(c);

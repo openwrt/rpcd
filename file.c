@@ -548,19 +548,16 @@ rpc_file_write(struct ubus_context *ctx, struct ubus_object *obj,
 	}
 
 	if (write(fd, data, data_len) < 0)
-		rv = -1;
+		rv = rpc_errno_status();
 
 out:
-	if (fsync(fd) < 0)
-		rv = -1;
+	if (fsync(fd) < 0 && !rv)
+		rv = rpc_errno_status();
 
 	close(fd);
 	sync();
 
-	if (rv)
-		return rpc_errno_status();
-
-	return 0;
+	return rv;
 }
 
 static int
