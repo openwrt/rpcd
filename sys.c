@@ -83,7 +83,7 @@ rpc_cgi_password_set(struct ubus_context *ctx, struct ubus_object *obj,
                        struct blob_attr *msg)
 {
 	pid_t pid;
-	int fd, fds[2];
+	int fd, fds[2], status;
 	struct stat s;
 	struct blob_attr *tb[__RPC_P_MAX];
 	ssize_t n;
@@ -159,7 +159,12 @@ rpc_cgi_password_set(struct ubus_context *ctx, struct ubus_object *obj,
 
 		close(fds[1]);
 
-		waitpid(pid, NULL, 0);
+		while (waitpid(pid, &status, 0) < 0)
+			if (errno != EINTR)
+				return UBUS_STATUS_UNKNOWN_ERROR;
+
+		if (!WIFEXITED(status) || WEXITSTATUS(status))
+			return UBUS_STATUS_UNKNOWN_ERROR;
 
 		return 0;
 	}
