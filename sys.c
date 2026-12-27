@@ -463,8 +463,7 @@ rpc_sys_reboot(struct ubus_context *ctx, struct ubus_object *obj,
 		sync();
 		sleep(2);
 		reboot(RB_AUTOBOOT);
-		while (1)
-			;
+		_exit(127);
 	}
 
 	return 0;
