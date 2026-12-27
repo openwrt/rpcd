@@ -568,7 +568,7 @@ rpc_file_md5(struct ubus_context *ctx, struct ubus_object *obj,
              struct ubus_request_data *req, const char *method,
              struct blob_attr *msg)
 {
-	int rv, i;
+	int i;
 	char *path;
 	struct stat s;
 	uint8_t md5[16];
@@ -580,7 +580,7 @@ rpc_file_md5(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!S_ISREG(s.st_mode))
 		return UBUS_STATUS_NOT_SUPPORTED;
 
-	if ((rv = md5sum(path, md5)) <= 0)
+	if (md5sum(path, md5) < 0)
 		return rpc_errno_status();
 
 	blob_buf_init(&buf, 0);
