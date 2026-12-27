@@ -125,9 +125,10 @@ struct call_context {
 	const char *argv[4];
 	char *method;
 	char *input;
+	int input_len;
+	int input_pos;
 	json_tokener *tok;
 	json_object *obj;
-	bool input_done;
 	bool output_done;
 };
 
@@ -135,14 +136,20 @@ static int
 rpc_plugin_call_stdin_cb(struct ustream *s, void *priv)
 {
 	struct call_context *c = priv;
+	int wr;
 
-	if (!c->input_done)
+	/* ustream_write() takes what fits into the pipe and the buffers of the
+	 * stream, the rest is written in the next calls, as the pipe drains. */
+	if (c->input_pos < c->input_len)
 	{
-		ustream_write(s, c->input, strlen(c->input), false);
-		c->input_done = true;
+		wr = ustream_write(s, c->input + c->input_pos,
+		                   c->input_len - c->input_pos, false);
+
+		if (wr > 0)
+			c->input_pos += wr;
 	}
 
-	return 0;
+	return c->input_len - c->input_pos;
 }
 
 static int
@@ -218,6 +225,8 @@ rpc_plugin_call(struct ubus_context *ctx, struct ubus_object *obj,
 
 	if (!c->input || !c->tok)
 		goto fail;
+
+	c->input_len = strlen(c->input);
 
 	plugin = c->path + sprintf(c->path, "%s/", RPC_PLUGIN_DIRECTORY);
 
